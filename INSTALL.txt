@@ -1,0 +1,13 @@
+ASOKA 2.1 — обновление мобильного дизайна
+
+Содержимое архива:
+- asoka_app.py — обновлённый код Flask-приложения
+- static/asoka-icon.png — фирменная иконка Asoka
+
+Установка в GitHub с iPhone:
+1. Откройте репозиторий asoka-marketplace.
+2. Откройте asoka_app.py → Edit (карандаш), замените содержимое новым файлом или удалите старый и загрузите новый с тем же именем в корень репозитория.
+3. Создайте папку static, если её ещё нет, и загрузите туда asoka-icon.png.
+4. Commit changes. Render должен автоматически выполнить новый deploy.
+
+Не удаляйте app.db, uploads, requirements.txt, render.yaml или wsgi.py.
