@@ -1455,6 +1455,285 @@ def lan_ip():
         s.close()
 
 
+
+# ---------- Native Android API (v1) ----------
+# Mobile clients authenticate with a random bearer token. Only the SHA-256
+# digest is stored in SQLite; existing browser-session authentication remains unchanged.
+import hashlib
+
+def _api_token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def _api_user():
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        return None
+    token = header[7:].strip()
+    if not token or len(token) > 256:
+        return None
+    row = db().execute("""
+        SELECT u.* FROM api_tokens t
+        JOIN users u ON u.id=t.user_id
+        WHERE t.token_hash=? AND (t.expires_at=0 OR t.expires_at>?)
+    """, (_api_token_hash(token), int(time.time()))).fetchone()
+    return row
+
+def _api_user_json(user):
+    return {
+        "id": user["id"], "email": user["email"],
+        "display_name": user["display_name"] or "",
+        "avatar_url": url_for("uploads", name=user["avatar"], _external=True) if user["avatar"] else "",
+        "bio": user["bio"] or "", "is_verified": bool(user["is_verified"])
+    }
+
+def _api_item_json(row, favorite=False):
+    photos = db().execute(
+        "SELECT filename FROM item_photos WHERE item_id=? ORDER BY position,id",
+        (row["id"],)
+    ).fetchall()
+    if not photos and row["photo"]:
+        photo_names = [row["photo"]]
+    else:
+        photo_names = [p["filename"] for p in photos]
+    try:
+        specs = json.loads(row["specs"] or "{}")
+    except (TypeError, ValueError):
+        specs = {}
+    return {
+        "id": row["id"], "title": row["title"],
+        "description": row["description"] or "", "price": row["price"],
+        "category": row["category"], "city": row["city"],
+        "created": row["created"], "photo_urls": [
+            url_for("uploads", name=name, _external=True) for name in photo_names
+        ],
+        "photo_url": url_for("uploads", name=photo_names[0], _external=True) if photo_names else "",
+        "specs": specs, "size": row["size"] or "",
+        "seller": {
+            "id": row["user_id"], "name": row["display_name"] or "Продавец Asoka",
+            "avatar_url": url_for("uploads", name=row["avatar"], _external=True) if row["avatar"] else "",
+            "verified": bool(row["is_verified"])
+        },
+        "is_favorite": bool(favorite)
+    }
+
+def _api_item_query(where="i.active=1", args=(), user_id=None, limit=60):
+    rows = db().execute("""
+        SELECT i.*, u.display_name,u.avatar,u.is_verified,
+               CASE WHEN f.user_id IS NULL THEN 0 ELSE 1 END AS is_favorite
+        FROM items i JOIN users u ON u.id=i.user_id
+        LEFT JOIN favorites f ON f.item_id=i.id AND f.user_id=?
+        WHERE """ + where + """
+        ORDER BY (i.promoted_until>?) DESC, i.created DESC LIMIT ?
+    """, (user_id or -1, *args, int(time.time()), limit)).fetchall()
+    return [_api_item_json(r, r["is_favorite"]) for r in rows]
+
+# Create the token table independently of the legacy schema migration. This is additive.
+with sqlite3.connect(DB_PATH) as _api_conn:
+    _api_conn.execute("""CREATE TABLE IF NOT EXISTS api_tokens(
+        id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""")
+    _api_conn.execute("CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)")
+    _api_conn.commit()
+
+@app.route("/api/v1/health", methods=["GET"])
+def api_v1_health():
+    return jsonify(ok=True, service="Asoka Marketplace API", version=1)
+
+@app.route("/api/v1/categories", methods=["GET"])
+def api_v1_categories():
+    return jsonify(categories=CATEGORIES)
+
+@app.route("/api/v1/items", methods=["GET"])
+def api_v1_items():
+    q = request.args.get("q", "").strip()[:100]
+    cat = request.args.get("category", "").strip()
+    pmin = request.args.get("price_min", type=int)
+    pmax = request.args.get("price_max", type=int)
+    try:
+        limit = min(100, max(1, int(request.args.get("limit", 60))))
+    except (TypeError, ValueError):
+        limit = 60
+    where, args = ["i.active=1"], []
+    if q:
+        where.append("(i.title LIKE ? OR i.description LIKE ?)")
+        args.extend([f"%{q}%", f"%{q}%"])
+    if cat and cat in CATEGORIES:
+        where.append("i.category=?")
+        args.append(cat)
+    if pmin is not None:
+        where.append("i.price>=?")
+        args.append(max(0, pmin))
+    if pmax is not None:
+        where.append("i.price<=?")
+        args.append(max(0, pmax))
+    user = _api_user()
+    return jsonify(items=_api_item_query(" AND ".join(where), tuple(args),
+                                         user["id"] if user else None, limit))
+
+@app.route("/api/v1/items/<int:item_id>", methods=["GET"])
+def api_v1_item_detail(item_id):
+    row = db().execute("""
+        SELECT i.*,u.display_name,u.avatar,u.is_verified
+        FROM items i JOIN users u ON u.id=i.user_id
+        WHERE i.id=? AND i.active=1
+    """, (item_id,)).fetchone()
+    if not row:
+        return jsonify(error="Объявление не найдено"), 404
+    user = _api_user()
+    fav = False
+    if user:
+        fav = bool(db().execute(
+            "SELECT 1 FROM favorites WHERE user_id=? AND item_id=?",
+            (user["id"], item_id)).fetchone())
+    return jsonify(item=_api_item_json(row, fav))
+
+@app.route("/api/v1/register", methods=["POST"])
+def api_v1_register():
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email", "")).strip().lower()[:254]
+    password = str(data.get("password", ""))
+    display_name = str(data.get("display_name", "")).strip()[:50]
+    if not email or "@" not in email or len(password) < 8 or not display_name:
+        return jsonify(error="Укажите имя, корректную почту и пароль не короче 8 символов"), 400
+    first = db().execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    try:
+        cur = db().execute(
+            "INSERT INTO users(email,password,contact,is_admin,display_name) VALUES(?,?,?,?,?)",
+            (email, generate_password_hash(password), "",
+             int(first or email == os.environ.get("ADMIN_EMAIL", "").strip().lower()),
+             display_name))
+        db().commit()
+        user_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        return jsonify(error="Такая почта уже зарегистрирована"), 409
+    token = secrets.token_urlsafe(40)
+    db().execute("INSERT INTO api_tokens(user_id,token_hash,created) VALUES(?,?,?)",
+                 (user_id, _api_token_hash(token), int(time.time())))
+    db().commit()
+    user = db().execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    return jsonify(token=token, user=_api_user_json(user)), 201
+
+@app.route("/api/v1/login", methods=["POST"])
+def api_v1_login():
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email", "")).strip().lower()
+    password = str(data.get("password", ""))
+    user = db().execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+    if not user or not check_password_hash(user["password"], password):
+        return jsonify(error="Неверная почта или пароль"), 401
+    token = secrets.token_urlsafe(40)
+    db().execute("INSERT INTO api_tokens(user_id,token_hash,created) VALUES(?,?,?)",
+                 (user["id"], _api_token_hash(token), int(time.time())))
+    db().commit()
+    return jsonify(token=token, user=_api_user_json(user))
+
+@app.route("/api/v1/logout", methods=["POST"])
+def api_v1_logout():
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        db().execute("DELETE FROM api_tokens WHERE token_hash=?",
+                     (_api_token_hash(header[7:].strip()),))
+        db().commit()
+    return jsonify(ok=True)
+
+@app.route("/api/v1/me", methods=["GET"])
+def api_v1_me():
+    user = _api_user()
+    if not user:
+        return jsonify(error="Требуется вход"), 401
+    return jsonify(user=_api_user_json(user))
+
+@app.route("/api/v1/favorites", methods=["GET"])
+def api_v1_favorites():
+    user = _api_user()
+    if not user:
+        return jsonify(error="Требуется вход"), 401
+    return jsonify(items=_api_item_query(
+        "i.active=1 AND f.user_id=?", (user["id"],), user["id"], 100))
+
+@app.route("/api/v1/favorites/<int:item_id>", methods=["POST", "DELETE"])
+def api_v1_favorite_toggle(item_id):
+    user = _api_user()
+    if not user:
+        return jsonify(error="Требуется вход"), 401
+    exists = db().execute("SELECT 1 FROM items WHERE id=? AND active=1", (item_id,)).fetchone()
+    if not exists:
+        return jsonify(error="Объявление не найдено"), 404
+    if request.method == "DELETE":
+        db().execute("DELETE FROM favorites WHERE user_id=? AND item_id=?", (user["id"], item_id))
+        active = False
+    else:
+        db().execute("INSERT OR IGNORE INTO favorites(user_id,item_id,created) VALUES(?,?,?)",
+                     (user["id"], item_id, int(time.time())))
+        active = True
+    db().commit()
+    return jsonify(ok=True, is_favorite=active)
+
+@app.route("/api/v1/cart", methods=["GET"])
+def api_v1_cart():
+    user = _api_user()
+    if not user:
+        return jsonify(error="Требуется вход"), 401
+    rows = db().execute("""
+        SELECT i.*,u.display_name,u.avatar,u.is_verified,c.quantity,
+               CASE WHEN f.user_id IS NULL THEN 0 ELSE 1 END AS is_favorite
+        FROM cart_items c JOIN items i ON i.id=c.item_id
+        JOIN users u ON u.id=i.user_id
+        LEFT JOIN favorites f ON f.item_id=i.id AND f.user_id=?
+        WHERE c.user_id=? AND i.active=1 ORDER BY c.created DESC
+    """, (user["id"], user["id"])).fetchall()
+    return jsonify(items=[dict(_api_item_json(r, r["is_favorite"]), quantity=r["quantity"]) for r in rows])
+
+@app.route("/api/v1/cart/<int:item_id>", methods=["POST", "DELETE"])
+def api_v1_cart_item(item_id):
+    user = _api_user()
+    if not user:
+        return jsonify(error="Требуется вход"), 401
+    if not db().execute("SELECT 1 FROM items WHERE id=? AND active=1", (item_id,)).fetchone():
+        return jsonify(error="Объявление не найдено"), 404
+    if request.method == "DELETE":
+        db().execute("DELETE FROM cart_items WHERE user_id=? AND item_id=?", (user["id"], item_id))
+    else:
+        db().execute("""INSERT INTO cart_items(user_id,item_id,quantity,created) VALUES(?,?,1,?)
+            ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=quantity+1""",
+            (user["id"], item_id, int(time.time())))
+    db().commit()
+    return jsonify(ok=True)
+
+@app.route("/api/v1/listings", methods=["POST"])
+def api_v1_create_listing():
+    user = _api_user()
+    if not user:
+        return jsonify(error="Требуется вход"), 401
+    data = request.get_json(silent=True) or {}
+    title = str(data.get("title", "")).strip()[:120]
+    description = str(data.get("description", "")).strip()[:3000]
+    category = str(data.get("category", "")).strip()
+    try:
+        price = int(data.get("price"))
+    except (TypeError, ValueError):
+        price = -1
+    if not title or price < 0 or category not in CATEGORIES:
+        return jsonify(error="Проверьте название, цену и категорию"), 400
+    specs = data.get("specs", {})
+    if not isinstance(specs, dict):
+        specs = {}
+    allowed = {f[0] for f in SPEC_FIELDS.get(category, [])}
+    specs = {str(k): str(v).strip()[:100] for k, v in specs.items()
+             if k in allowed and str(v).strip()}
+    size = specs.get("size", "")
+    cur = db().execute(
+        "INSERT INTO items(user_id,title,description,size,price,category,city,photo,created,specs) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (user["id"], title, description, size, price, category, CITY, None,
+         int(time.time()), json.dumps(specs, ensure_ascii=False)))
+    db().commit()
+    return jsonify(ok=True, item_id=cur.lastrowid,
+                   item_url=url_for("item", item_id=cur.lastrowid, _external=True)), 201
+
+
 if __name__ == "__main__":
     port = 5000
     print("\nНа этом компьютере:        http://127.0.0.1:%d" % port)
