@@ -1,0 +1,779 @@
+import os
+import secrets
+import socket
+import sqlite3
+import time
+import uuid
+
+from flask import (Flask, abort, flash, g, redirect, render_template_string,
+                   request, send_from_directory, session, url_for)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE, "app.db")
+UPLOADS = os.path.join(BASE, "uploads")
+KEY_PATH = os.path.join(BASE, "secret.key")
+os.makedirs(UPLOADS, exist_ok=True)
+
+
+def load_secret():
+    """Секретный ключ создаётся один раз и хранится в файле secret.key."""
+    if os.environ.get("SECRET_KEY"):
+        return os.environ["SECRET_KEY"]
+    if not os.path.exists(KEY_PATH):
+        with open(KEY_PATH, "w") as f:
+            f.write(secrets.token_hex(32))
+    with open(KEY_PATH) as f:
+        return f.read().strip()
+
+
+app = Flask(__name__)
+app.secret_key = load_secret()
+app.config["MAX_CONTENT_LENGTH"] = 40 * 1024 * 1024  # up to 8 photos
+
+ALLOWED = {"jpg", "jpeg", "png", "webp"}
+MAX_PHOTOS = 8
+CITY = "Новосибирск"
+PROMO_SECONDS = 7 * 24 * 3600
+REPORT_REASONS = ["Мошенничество", "Спам", "Запрещённый товар",
+                  "Неверная категория", "Другое"]
+# категория: (цвет, значок)
+CATEGORY_STYLE = {
+    "Женская одежда": ("#e879a9", "👗"),
+    "Мужская одежда": ("#159b72", "👔"),
+    "Детская одежда": ("#e6a23c", "🧸"),
+    "Обувь": ("#10a878", "👟"),
+    "Сумки и аксессуары": ("#6b9b77", "👜"),
+    "Электроника": ("#278c85", "🎧"),
+    "Компьютеры и техника": ("#4d8b9b", "💻"),
+    "Дом и интерьер": ("#b58a62", "🪴"),
+    "Спорт и отдых": ("#3b9c78", "⚽"),
+    "Красота и уход": ("#c77d9d", "🧴"),
+    "Хобби и творчество": ("#8b83c6", "🎨"),
+    "Книги и учебники": ("#9b805f", "📚"),
+    "Игры и приставки": ("#6c83c5", "🎮"),
+    "Детские товары": ("#d69b45", "🧸"),
+    "Автотовары": ("#64748b", "🚗"),
+    "Инструменты": ("#b7793e", "🛠️"),
+    "Другое": ("#159b72", "✨"),
+}
+CATEGORIES = list(CATEGORY_STYLE)
+
+
+@app.context_processor
+def inject():
+    return dict(cs=lambda c: CATEGORY_STYLE.get(c, ("#159b72", "🛍️")), contact_url=contact_url)
+
+
+@app.template_filter("rub")
+def rub(n):
+    return f"{n:,}".replace(",", " ") + " ₽"
+
+
+@app.template_filter("dt")
+def dt(ts):
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts or 0))
+
+
+# ---------- база данных ----------
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_):
+    conn = g.pop("db", None)
+    if conn:
+        conn.close()
+
+
+def add_column(conn, table, col_def):
+    name = col_def.split()[0]
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if name not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_def}")
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL, contact TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS items(
+        id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+        title TEXT NOT NULL, description TEXT, price INTEGER NOT NULL,
+        category TEXT NOT NULL, city TEXT NOT NULL, photo TEXT,
+        created INTEGER NOT NULL, promoted_until INTEGER DEFAULT 0,
+        active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS reports(
+        id INTEGER PRIMARY KEY, item_id INTEGER, reason TEXT, created INTEGER);
+    """)
+    # миграции для баз, созданных прошлой версией
+    add_column(conn, "users", "is_admin INTEGER DEFAULT 0")
+    add_column(conn, "reports", "reporter_id INTEGER")
+    add_column(conn, "reports", "status TEXT DEFAULT 'new'")
+    add_column(conn, "items", "size TEXT DEFAULT ''")
+    add_column(conn, "users", "display_name TEXT DEFAULT ''")
+    add_column(conn, "users", "avatar TEXT DEFAULT ''")
+    conn.execute("""CREATE TABLE IF NOT EXISTS item_photos(
+        id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL,
+        filename TEXT NOT NULL, position INTEGER DEFAULT 0)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS favorites(
+        user_id INTEGER NOT NULL, item_id INTEGER NOT NULL,
+        created INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(user_id, item_id))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cart_items(
+        user_id INTEGER NOT NULL, item_id INTEGER NOT NULL,
+        quantity INTEGER NOT NULL DEFAULT 1,
+        created INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(user_id, item_id))""")
+    # Подхватываем старые одиночные фото, не дублируя их при повторном запуске.
+    conn.execute("""INSERT INTO item_photos(item_id, filename, position)
+        SELECT i.id, i.photo, 0 FROM items i
+        WHERE COALESCE(i.photo, '') != ''
+        AND NOT EXISTS (SELECT 1 FROM item_photos p WHERE p.item_id=i.id)""")
+    # Назначаем администратором аккаунт, указанный в Render Environment.
+    # Сравнение без учёта регистра и случайных пробелов.
+    admin_email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    if admin_email:
+        conn.execute(
+            "UPDATE users SET is_admin=1 WHERE lower(trim(email))=?",
+            (admin_email,)
+        )
+
+    # Если администратор ещё не назначен, админом становится первый пользователь.
+    has_admin = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE is_admin=1").fetchone()[0]
+    if not has_admin:
+        conn.execute("UPDATE users SET is_admin=1 WHERE id="
+                     "(SELECT MIN(id) FROM users)")
+    conn.commit()
+    conn.close()
+
+
+# Инициализация обязательна и при запуске через Gunicorn/WSGI на Render.
+# Раньше она выполнялась только при запуске файла напрямую.
+init_db()
+
+
+def current_user():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    return db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+
+def admin_required():
+    u = current_user()
+    if not u or not u["is_admin"]:
+        abort(403)
+    return u
+
+
+# ---------- оформление ----------
+LAYOUT = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f2faf5">
+<title>{{ title or 'Asoka' }} — Asoka Marketplace</title>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='asoka-icon.png') }}"><link rel="apple-touch-icon" href="{{ url_for('static', filename='asoka-icon.png') }}">
+<style>
+:root{--green:#079b68;--green-dark:#073f30;--mint:#d9f5e5;--ink:#142d24;--muted:#75847d;--paper:#f4faf6;--line:#e4eee8;--shadow:0 10px 28px rgba(13,72,48,.08);--grad:linear-gradient(135deg,#087a55,#16b981 58%,#8be7bd)}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;color:var(--ink);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:radial-gradient(circle at 8% 8%,#e4f8ec 0,transparent 28%),radial-gradient(circle at 96% 60%,#eaf8f0 0,transparent 24%),var(--paper);min-height:100vh;overflow-x:hidden;padding-bottom:0}
+body:before,body:after{content:"";position:fixed;z-index:-1;pointer-events:none;border:2px solid #bcebd1;opacity:.62;border-radius:48% 52% 55% 45%;width:270px;height:270px;top:185px;left:-195px;transform:rotate(25deg)}body:after{width:205px;height:205px;top:auto;left:auto;right:-145px;bottom:110px;transform:rotate(-25deg)}
+a{color:inherit;text-decoration:none}button,input,select,textarea{font:inherit}button{cursor:pointer}
+.site-header{height:92px;max-width:1180px;margin:auto;padding:14px 28px;display:flex;align-items:center;gap:22px;position:relative;z-index:5}
+.brand{display:flex;align-items:center;gap:13px;font-size:35px;font-weight:900;letter-spacing:-1.6px;color:#087a55}.brand img{width:64px;height:64px;object-fit:cover;border-radius:19px;box-shadow:0 8px 20px #0b9b6b22}.header-spacer{flex:1}.header-icon{width:44px;height:44px;border:0;background:transparent;color:var(--green-dark);display:grid;place-items:center;border-radius:14px}.header-icon svg{width:27px;height:27px;stroke:currentColor;fill:none;stroke-width:2}.desktop-links{display:flex;align-items:center;gap:18px;font-size:14px;font-weight:700;color:#315b47}.desktop-links .btn{color:#fff}
+main{max-width:1180px;margin:12px auto 70px;padding:0 28px;animation:fadeIn .3s ease}body.leaving main{opacity:0;transform:translateY(-5px);transition:.18s}
+.mobile-search{height:66px;background:#fff;border:1px solid #edf3ee;border-radius:25px;box-shadow:var(--shadow);display:flex;align-items:center;gap:14px;padding:0 22px;margin:12px 0 42px}.mobile-search .search-symbol{font-size:0;width:24px;height:24px;flex:none}.mobile-search .search-symbol svg,.mobile-search .filter-symbol svg{width:24px;height:24px;stroke:#173e30;fill:none;stroke-width:2.5}.mobile-search input{border:0!important;outline:0!important;box-shadow:none!important;background:transparent;min-width:0;flex:1;font-size:20px;padding:0;color:var(--ink)}.mobile-search input::placeholder{color:#a1aaa5}.mobile-search button{border:0;background:transparent;padding:5px;display:grid;place-items:center}.mobile-search button svg{width:25px;height:25px;stroke:#173e30;fill:none;stroke-width:2}
+.mobile-section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 19px}.mobile-section h2{font-size:27px;letter-spacing:-1px;margin:0;font-weight:850}.mobile-section>a{font-weight:800;color:var(--green);font-size:17px;white-space:nowrap}
+.mobile-categories{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:52px}.mobile-category{min-width:0;height:112px;border-radius:29px;background:linear-gradient(145deg,#dcf7e7,#d1f1df);display:flex;flex-direction:column;justify-content:center;align-items:center;gap:10px;color:#064432;font-weight:800;font-size:14px;box-shadow:0 5px 16px #0b9b6b08}.mobile-category .cat-icon{height:34px;display:grid;place-items:center}.mobile-category svg{width:31px;height:31px;stroke:#064432;fill:none;stroke-width:2.4}.mobile-category .cat-icon.emoji{font-size:28px}
+.filters{display:none}.section-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 20px}.section-title h2{font-size:27px;letter-spacing:-1px;margin:0}.section-title span{font-size:13px;color:var(--muted)}.category-row{display:none}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.mobile-card{background:#fff;border:1px solid #edf2ee;border-radius:19px;overflow:hidden;box-shadow:0 7px 22px rgba(13,72,48,.07);position:relative;min-width:0;display:block;animation:fadeUp .35s ease both;animation-delay:calc(min(var(--i),12)*35ms)}.mobile-card .imgbox{height:210px;position:relative;background:linear-gradient(135deg,#e1f7eb,#f7fffa);overflow:hidden}.mobile-card img,.mobile-card .ph{width:100%;height:100%;object-fit:cover;display:flex;align-items:center;justify-content:center}.mobile-card .ph{font-size:54px}.mobile-fav{position:absolute;right:11px;top:11px;width:39px;height:39px;border-radius:50%;background:#ffffff55;backdrop-filter:blur(8px);color:white;display:grid;place-items:center;font-size:31px;line-height:1;text-shadow:0 1px 5px #0005}.mobile-card .t{padding:12px 13px 15px}.mobile-card .price{font-size:21px;font-weight:900;letter-spacing:-.6px;color:#0c3f2e}.mobile-card .card-title{font-size:15px;line-height:1.32;margin:7px 0 11px;min-height:39px;font-weight:550}.mobile-card .card-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:#89958f;font-size:12px}.size-chip{background:#e8f8ee;color:#176044;border-radius:7px;padding:4px 7px;font-size:11px;font-weight:750}.promo{position:absolute;z-index:2;top:10px;left:10px;background:#d2f6df;color:#075b3d;border-radius:9px;padding:5px 9px;font-size:11px;font-weight:800}.badge{display:none}
+.empty-state{grid-column:1/-1;padding:30px 0;color:var(--ink);font-size:19px;line-height:1.45;max-width:390px}.site-footer{display:none}.bottom-nav{display:none}
+form.box,.item,.panel{background:rgba(255,255,255,.96);border:1px solid #e8f0ea;padding:24px;border-radius:22px;box-shadow:var(--shadow)}form.box{max-width:650px;margin:0 auto}.form-heading{margin:0 0 5px;font-size:25px}.form-subtitle{color:var(--muted);margin:0 0 22px;font-size:14px}.field-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.field{margin-bottom:14px}.field label{display:block;font-size:13px;font-weight:750;margin:0 0 5px 2px}.field small{color:var(--muted);display:block;margin:3px 2px}.field.full{grid-column:1/-1}input,select,textarea{padding:12px 14px;width:100%;border:1.5px solid #dceae1;border-radius:12px;background:#fff;color:var(--ink)}input:focus,select:focus,textarea:focus{outline:0;border-color:var(--green);box-shadow:0 0 0 4px #0b9b6b17}textarea{resize:vertical;min-height:125px}button,.btn{background:var(--grad);color:#fff;border:0;padding:11px 18px;border-radius:12px;text-decoration:none;display:inline-block;font-weight:750}.btn.red{background:linear-gradient(135deg,#ff6868,#df477e)}.btn.gold{background:linear-gradient(135deg,#ffb84d,#ff8a45)}.btn.gray{background:#8d9a92}.flash{background:#fff4d9;border:1px solid #f5e3b8;padding:12px 14px;border-radius:12px;margin-bottom:14px}.item{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(280px,.95fr);gap:28px}.item-photo{width:100%;height:430px;object-fit:cover;border-radius:17px;background:#f2f8f4}.item-info h1{font-size:30px;margin:12px 0}.item-price{font-size:30px;font-weight:900;margin:8px 0 14px}.detail-box{background:#f7fbf8;border:1px solid #e8f0ea;border-radius:15px;padding:15px 17px;margin:13px 0}.detail-box h3{font-size:13px;color:#718078;margin:0 0 8px}.detail-box p{margin:0;white-space:pre-wrap;line-height:1.6}.contact-box{background:#edfaf2;border:1px solid #d7f0e1;border-radius:15px;padding:15px;margin-top:18px}.stats{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:20px}.stat{flex:1;min-width:140px;background:#fff;border-radius:14px;padding:14px 18px;box-shadow:var(--shadow);border-left:5px solid var(--green)}.stat b{display:block;font-size:26px}.tw{overflow-x:auto}table{width:100%;border-collapse:collapse;background:#fff;border-radius:14px;overflow:hidden}th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #eee;vertical-align:top;font-size:14px}th{background:#e8f7ee}.new{color:#d6246e;font-weight:700}.done{color:#10b981}.profile-head{display:flex;align-items:center;gap:16px;margin-bottom:18px}.profile-avatar{width:78px;height:78px;border-radius:50%;object-fit:cover;background:#e1f7eb;display:grid;place-items:center;font-size:30px}
+#loader{position:fixed;inset:0;opacity:0;pointer-events:none;z-index:99}#loader.on{opacity:1;pointer-events:auto;background:#ffffff66;backdrop-filter:blur(2px);transition:opacity .2s .15s}#loader .bar{position:absolute;top:0;left:0;right:0;height:3px;overflow:hidden}#loader .bar i{display:block;height:100%;width:50%;background:var(--grad);animation:bar 1s infinite ease-in-out}
+@keyframes fadeIn{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}@keyframes fadeUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}@keyframes bar{from{transform:translateX(-100%)}to{transform:translateX(200%)}}
+@media(min-width:760px){.site-header{border-bottom:1px solid #e8f0ea}.mobile-search{max-width:700px;margin:28px auto 42px}.mobile-categories{max-width:800px}.grid{grid-template-columns:repeat(3,minmax(0,1fr))}.mobile-card .imgbox{height:250px}.bottom-nav{display:none}.desktop-links{display:flex}}
+@media(max-width:759px){body{padding-bottom:calc(100px + env(safe-area-inset-bottom))}.site-header{height:94px;padding:12px 20px;gap:12px}.brand{font-size:31px;gap:10px}.brand img{width:62px;height:62px;border-radius:19px}.desktop-links{display:none}.header-icon{width:42px;height:42px}.header-icon svg{width:27px;height:27px}main{padding:0 20px;margin:14px auto 30px}.mobile-search{margin:10px 0 42px;height:64px;padding:0 18px;border-radius:25px}.mobile-search input{font-size:19px}.mobile-section h2{font-size:26px}.mobile-section>a{font-size:16px}.mobile-categories{gap:10px;margin-bottom:48px}.mobile-category{height:112px;border-radius:28px;font-size:13px}.grid{gap:13px}.mobile-card .imgbox{height:clamp(145px,49vw,205px)}.mobile-card .price{font-size:20px}.mobile-card .card-title{font-size:14px}.bottom-nav{position:fixed;z-index:30;left:0;right:0;bottom:0;min-height:86px;padding:9px 10px calc(9px + env(safe-area-inset-bottom));display:grid;grid-template-columns:repeat(5,1fr);align-items:end;background:rgba(255,255,255,.91);backdrop-filter:blur(18px);border:1px solid #e5eee8;border-bottom:0;border-radius:26px 26px 0 0;box-shadow:0 -8px 28px rgba(14,72,48,.08)}.nav-item{height:62px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;color:#718078;font-size:12px;font-weight:750;white-space:nowrap}.nav-item svg{width:25px;height:25px;stroke:currentColor;fill:none;stroke-width:2.2}.nav-item.active{color:var(--green)}.nav-item.sell{height:78px;margin-top:-26px}.nav-item.sell .plus{width:70px;height:70px;border-radius:50%;background:var(--grad);color:#fff;display:grid;place-items:center;font-size:44px;font-weight:300;box-shadow:0 8px 20px #0b9b6b38}.nav-item.sell span:last-child{margin-top:-2px}.item{grid-template-columns:1fr;gap:16px;padding:17px}.item-photo{height:300px}.field-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.stats{gap:8px}.stat{min-width:120px}.tw{max-width:100%}}
+@media(max-width:370px){main{padding:0 14px}.site-header{padding-left:14px;padding-right:14px}.brand{font-size:27px}.brand img{width:55px;height:55px}.mobile-categories{gap:7px}.mobile-category{font-size:11px;height:100px}.mobile-card .imgbox{height:140px}.nav-item{font-size:10px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ASOKA 2.2 — визуальная система по утверждённому iPhone-макету */
+body{background:radial-gradient(ellipse at 10% 12%,#e1f8e9 0,transparent 35%),radial-gradient(ellipse at 90% 62%,#e9f8ef 0,transparent 30%),#f4faf6;color:#123629}
+body:before{width:310px;height:310px;left:-225px;top:300px;opacity:.5}body:after{width:245px;height:245px;right:-175px;bottom:180px;opacity:.5}
+.site-header{height:100px;padding:12px 28px;gap:14px}.brand{font-size:37px;letter-spacing:-1.8px;gap:14px}.brand img{width:68px;height:68px;border-radius:20px;box-shadow:0 7px 22px #079b6840}.header-icon{width:46px;height:46px;border-radius:15px;color:#073f30}
+.mobile-search{height:68px;border-radius:28px;margin:12px 0 42px;box-shadow:0 7px 24px #174b3010}.mobile-search input{font-size:19px}
+.mobile-section h2,.section-title h2{font-size:29px;letter-spacing:-1.2px}.mobile-category{height:118px;border-radius:29px;background:linear-gradient(145deg,#dcf8e7,#d1f2df);font-size:15px}.mobile-category .cat-icon.emoji{font-size:30px}
+.mobile-card{border:0;border-radius:18px;box-shadow:0 7px 24px #143f2b12}.mobile-card .imgbox{height:230px}.mobile-card .t{padding:12px 14px 15px}.mobile-card .price{font-size:22px;font-weight:900}.mobile-card .card-title{font-size:15px;line-height:1.35}.mobile-card .card-meta{font-size:12px;color:#829088}.mobile-fav{width:42px;height:42px;background:#ffffff55;color:white;border:1px solid #ffffff80;backdrop-filter:blur(8px)}
+.bottom-nav{background:rgba(255,255,255,.88);border-color:#e6f0e9;box-shadow:0 -8px 30px #174b3010}.nav-item{font-size:12px}.nav-item.active{color:#079b68}.nav-item.sell .plus{background:linear-gradient(135deg,#0cbd78,#07965f);box-shadow:0 8px 22px #079b6840}
+.auth-box{max-width:480px!important;padding:30px!important;border-radius:25px!important}.auth-kicker{display:block;color:#079b68;font-size:12px;font-weight:850;letter-spacing:1.5px;text-transform:uppercase;margin-bottom:8px}.auth-submit{width:100%;margin-top:5px;padding:14px 18px}.auth-switch{text-align:center;color:#718078;font-size:14px;margin:18px 0 0}.auth-switch a{color:#078b5e;font-weight:800}.cart-list{display:grid;gap:12px}.cart-row{display:flex;gap:14px;align-items:center;padding:13px;background:#fff;border-radius:18px;border:1px solid #e8f0ea}.cart-thumb{width:94px;height:94px;flex:none;border-radius:13px;background:#e5f7ec;display:grid;place-items:center;overflow:hidden;font-size:35px}.cart-thumb img{width:100%;height:100%;object-fit:cover}.cart-info{min-width:0;display:grid;gap:5px}.cart-info b{font-size:15px}.cart-info strong{font-size:18px}.cart-info small,.muted-note{color:#7b8981}.cart-total{display:flex;justify-content:space-between;align-items:center;margin-top:18px;padding:18px;background:#e3f7eb;border-radius:16px}.cart-total b{font-size:22px}
+.item-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}.item-actions form{margin:0}.item-actions button{width:100%;min-height:48px}.btn-outline{background:#e8f7ee;color:#087a55}
+@media(max-width:759px){.site-header{height:90px;padding:10px 18px}.brand{font-size:33px;gap:11px}.brand img{width:62px;height:62px}.header-icon{width:40px;height:40px}.mobile-search{margin:10px 0 40px;height:65px}.mobile-section h2,.section-title h2{font-size:27px}.mobile-categories{gap:10px}.mobile-category{height:112px;font-size:13px}.grid{gap:12px}.mobile-card .imgbox{height:clamp(150px,48vw,205px)}.mobile-card .price{font-size:20px}.mobile-card .card-title{font-size:14px}.bottom-nav{min-height:88px;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}.nav-item{font-size:11px}.nav-item.sell{height:78px}.nav-item.sell .plus{width:68px;height:68px;font-size:43px}.auth-box{padding:22px!important}.cart-thumb{width:78px;height:78px}}
+
+/* ASOKA 2.2 — переключаемая тёмная тема */
+html[data-theme="dark"]{color-scheme:dark;--green:#32d58a;--green-dark:#d9f7e8;--mint:#123b2b;--ink:#f1f7f3;--muted:#9baaa2;--paper:#090e0c;--line:#26352e;--shadow:0 12px 30px rgba(0,0,0,.28);--grad:linear-gradient(135deg,#087a55,#16b981 58%,#8be7bd)}
+html[data-theme="dark"] body{background:radial-gradient(ellipse at 10% 12%,#09271b 0,transparent 35%),radial-gradient(ellipse at 90% 62%,#0b2118 0,transparent 30%),#090e0c;color:var(--ink)}
+html[data-theme="dark"] body:before,html[data-theme="dark"] body:after{border-color:#155b3b;opacity:.34}
+html[data-theme="dark"] .brand{color:#4ade9a}html[data-theme="dark"] .header-icon{color:#d8f6e7}html[data-theme="dark"] .desktop-links{color:#c1d5ca}
+html[data-theme="dark"] .mobile-search,html[data-theme="dark"] .mobile-card,html[data-theme="dark"] form.box,html[data-theme="dark"] .item,html[data-theme="dark"] .panel,html[data-theme="dark"] .cart-row{background:#141b18;border-color:#293a31;color:#f1f7f3}
+html[data-theme="dark"] .mobile-search input,html[data-theme="dark"] input,html[data-theme="dark"] select,html[data-theme="dark"] textarea{background:#101714;color:#f1f7f3;border-color:#34483c}
+html[data-theme="dark"] .mobile-search input::placeholder,html[data-theme="dark"] input::placeholder,html[data-theme="dark"] textarea::placeholder{color:#87968d}
+html[data-theme="dark"] .mobile-search .search-symbol svg,html[data-theme="dark"] .mobile-search .filter-symbol svg,html[data-theme="dark"] .mobile-search button svg{stroke:#d9f7e8}
+html[data-theme="dark"] .mobile-category{background:linear-gradient(145deg,#173b2b,#10291f);color:#d8f6e7}html[data-theme="dark"] .mobile-category svg{stroke:#55d99b}
+html[data-theme="dark"] .mobile-card .price{color:#72e4aa}html[data-theme="dark"] .mobile-card .card-meta,html[data-theme="dark"] .cart-info small,html[data-theme="dark"] .muted-note{color:#a1afa7}
+html[data-theme="dark"] .size-chip,html[data-theme="dark"] .promo,html[data-theme="dark"] .btn-outline{background:#17452f;color:#8ce8b5}
+html[data-theme="dark"] .bottom-nav{background:rgba(15,22,18,.92);border-color:#293a31;box-shadow:0 -8px 30px rgba(0,0,0,.35)}html[data-theme="dark"] .nav-item{color:#a9b8af}html[data-theme="dark"] .nav-item.active{color:#48d995}
+html[data-theme="dark"] .detail-box{background:#111a15;border-color:#293a31}html[data-theme="dark"] .contact-box{background:#10291e;border-color:#20533a}html[data-theme="dark"] .cart-total{background:#153a29}
+html[data-theme="dark"] table{background:#141b18}html[data-theme="dark"] th{background:#1b3829}html[data-theme="dark"] td{border-color:#293a31}html[data-theme="dark"] .stat{background:#141b18}
+html[data-theme="dark"] .flash{background:#3a2c13;border-color:#70531e;color:#ffe7b0}html[data-theme="dark"] .auth-switch{color:#a8b7ae}html[data-theme="dark"] .auth-switch a{color:#65e5a5}html[data-theme="dark"] #loader.on{background:#080d0a99}
+
+/* ASOKA — компактная галерея на странице объявления */
+.item{min-width:0;align-items:start}
+.gallery{width:100%;min-width:0;max-width:100%;overflow:hidden}
+.gallery-main{display:block;width:100%;height:clamp(210px,34vw,340px);max-height:340px;object-fit:contain;background:#f0f5f1;border-radius:16px}
+.gallery-main.ph{display:flex;align-items:center;justify-content:center;font-size:64px}
+.thumbs{display:flex;gap:8px;max-width:100%;overflow-x:auto;padding:9px 1px 3px;scrollbar-width:thin}
+.thumbs button{width:62px;height:62px;min-width:62px;padding:0;border:2px solid transparent;border-radius:10px;background:#edf5ef;overflow:hidden;display:block}
+.thumbs button.active{border-color:var(--green)}
+.thumbs button img{display:block;width:100%;height:100%;object-fit:cover}
+.item-info{min-width:0;overflow-wrap:anywhere}
+@media(max-width:759px){
+ .item{display:flex;flex-direction:column;gap:12px;padding:12px;border-radius:16px}
+ .gallery{width:100%}
+ .gallery-main{height:clamp(190px,68vw,270px);max-height:270px;border-radius:12px}
+ .thumbs button{width:54px;height:54px;min-width:54px}
+ .item-info h1{font-size:22px;margin:8px 0}
+ .item-price{font-size:25px;margin:6px 0 10px}
+ .detail-box{padding:11px 13px;margin:9px 0;border-radius:12px}
+ .contact-box{padding:12px;margin-top:12px}
+}
+
+/* ASOKA — компактный каталог в стиле маркетплейсов */
+.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+.mobile-card{border:1px solid var(--line);border-radius:13px;box-shadow:0 2px 9px rgba(13,72,48,.055)}
+.mobile-card .imgbox{height:auto;aspect-ratio:1/1;max-height:172px}
+.mobile-card .imgbox img{width:100%;height:100%;object-fit:cover;display:block}
+.mobile-card .t{padding:9px 10px 11px}
+.mobile-card .price{font-size:18px;line-height:1.2;letter-spacing:-.35px}
+.mobile-card .card-title{font-size:13px;line-height:1.3;margin:5px 0 7px;min-height:34px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mobile-card .card-meta{font-size:10px;gap:4px}
+.mobile-fav{width:32px;height:32px;right:7px;top:7px;font-size:23px}
+.mobile-card .promo{top:7px;left:7px;padding:4px 7px;font-size:10px}
+@media(max-width:759px){.grid{gap:9px}.mobile-card .imgbox{height:auto;aspect-ratio:1/1;max-height:168px}.mobile-card .price{font-size:17px}.mobile-card .card-title{font-size:12px;min-height:31px}.mobile-card .t{padding:8px 9px 10px}}
+@media(min-width:760px){.grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.mobile-card .imgbox{height:auto;aspect-ratio:1/1;max-height:210px}}
+
+.theme-toggle{width:42px;height:42px;border:1px solid var(--line);border-radius:14px;background:transparent;color:var(--ink);display:grid;place-items:center;font-size:21px;padding:0;flex:none}.theme-toggle:active{transform:scale(.94)}
+@media(max-width:759px){.theme-toggle{width:40px;height:40px}}
+
+</style></head><body>
+<div id="loader"><div class="bar"><i></i></div></div>
+<header class="site-header">
+<a class="brand" href="{{ url_for('index') }}"><img src="{{ url_for('static', filename='asoka-icon.png') }}" alt="Asoka"><span>Asoka</span></a>
+<span class="header-spacer"></span>
+<a class="header-icon" href="{{ url_for('my_items') if user else url_for('login') }}" aria-label="Уведомления"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></a>
+<a class="header-icon" href="{{ url_for('profile') if user else url_for('login') }}" aria-label="Настройки"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2Z" transform="translate(-1 -1) scale(1.08)"/></svg></a>
+<button class="theme-toggle" id="themeToggle" type="button" aria-label="Переключить тему" title="Переключить тему"><span id="themeGlyph">☾</span></button>
+<nav class="desktop-links"><a href="{{ url_for('index') }}">Главная</a>{% if user %}<a href="{{ url_for('my_items') }}">Мои объявления</a><a href="{{ url_for('profile') }}">Профиль</a>{% if user.is_admin %}<a href="{{ url_for('admin') }}">Админка</a>{% endif %}<a class="btn" href="{{ url_for('new_item') }}">+ Подать</a><a href="{{ url_for('logout') }}">Выйти</a>{% else %}<a href="{{ url_for('login') }}">Войти</a><a class="btn" href="{{ url_for('register') }}">Регистрация</a>{% endif %}</nav>
+</header><main>
+{% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
+{{ content|safe }}</main>
+<nav class="bottom-nav" aria-label="Основная навигация">
+<a class="nav-item {{ 'active' if request.endpoint=='index' else '' }}" href="{{ url_for('index') }}"><svg viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></svg><span>Главная</span></a>
+<a class="nav-item {{ 'active' if request.endpoint=='favorites' else '' }}" href="{{ url_for('favorites') }}"><svg viewBox="0 0 24 24"><path d="M20.8 8.8c0 5.2-8.8 11-8.8 11s-8.8-5.8-8.8-11A4.8 4.8 0 0 1 12 6a4.8 4.8 0 0 1 8.8 2.8Z"/></svg><span>Избранное</span></a>
+<a class="nav-item sell" href="{{ url_for('new_item') if user else url_for('login') }}"><span class="plus">+</span><span>Продать</span></a>
+<a class="nav-item {{ 'active' if request.endpoint=='cart' else '' }}" href="{{ url_for('cart') }}"><svg viewBox="0 0 24 24"><path d="M3 3h2l2.2 12.2a2 2 0 0 0 2 1.8h8.9a2 2 0 0 0 2-1.6L22 7H6M10 21a1 1 0 1 0 0-2 1 1 0 0 0 0 2ZM18 21a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/></svg><span>Корзина</span></a>
+<a class="nav-item {{ 'active' if request.endpoint in ['profile','my_items'] else '' }}" href="{{ url_for('profile') if user else url_for('login') }}"><svg viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span>Профиль</span></a>
+</nav>
+<script>
+
+(function(){const root=document.documentElement,key='asoka-theme',glyph=document.getElementById('themeGlyph'),meta=document.querySelector('meta[name="theme-color"]');function apply(theme){root.dataset.theme=theme;if(glyph)glyph.textContent=theme==='dark'?'☀':'☾';if(meta)meta.setAttribute('content',theme==='dark'?'#090e0c':'#f2faf5')}let saved='light';try{saved=localStorage.getItem(key)||'light'}catch(e){}apply(saved==='dark'?'dark':'light');const btn=document.getElementById('themeToggle');if(btn)btn.addEventListener('click',function(){const next=root.dataset.theme==='dark'?'light':'dark';apply(next);try{localStorage.setItem(key,next)}catch(e){}})})();
+
+var L=document.getElementById('loader');document.addEventListener('click',function(e){var a=e.target.closest('a');if(!a||!a.href||a.target||e.ctrlKey||e.metaKey||e.shiftKey)return;if(a.origin!==location.origin||(a.getAttribute('href')||'').charAt(0)==='#')return;e.preventDefault();L.classList.add('on');setTimeout(function(){location.href=a.href},100)});document.addEventListener('submit',function(){L.classList.add('on')});window.addEventListener('pageshow',function(){L.classList.remove('on')});
+</script></body></html>"""
+
+
+def contact_url(value):
+    """Convert common seller contacts into a safe contact link."""
+    value = (value or "").strip()
+    if value.startswith("https://") or value.startswith("http://"):
+        return value
+    if value.startswith("@"):
+        return "https://t.me/" + value[1:]
+    compact = value.replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
+    if compact.startswith("+") or compact.isdigit():
+        return "tel:" + compact
+    return "#contact"
+
+
+def page(body, title="", **ctx):
+    user = current_user()
+    content = render_template_string(body, user=user, **ctx)
+    return render_template_string(LAYOUT, content=content, title=title,
+                                  user=user, city=CITY)
+
+
+# ---------- страницы ----------
+@app.route("/")
+def index():
+    q = request.args.get("q", "").strip()
+    cat = request.args.get("cat", "")
+    pmin = request.args.get("pmin", type=int)
+    pmax = request.args.get("pmax", type=int)
+    sql, args = "SELECT * FROM items WHERE active=1", []
+    if q:
+        sql += " AND (title LIKE ? OR description LIKE ?)"
+        args += [f"%{q}%", f"%{q}%"]
+    if cat:
+        sql += " AND category=?"
+        args.append(cat)
+    if pmin is not None:
+        sql += " AND price>=?"
+        args.append(pmin)
+    if pmax is not None:
+        sql += " AND price<=?"
+        args.append(pmax)
+    sql += " ORDER BY (promoted_until>?) DESC, created DESC LIMIT 100"
+    args.append(int(time.time()))
+    items = db().execute(sql, args).fetchall()
+    return page("""
+<form class="mobile-search" method="get" action="{{ url_for('index') }}">
+ <span class="search-symbol"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg></span>
+ <input name="q" placeholder="Поиск товаров..." value="{{ q }}" aria-label="Поиск товаров">
+ <button type="submit" aria-label="Показать фильтры"><svg viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+</form>
+<div class="mobile-section"><h2>Категории</h2><a href="#all-categories">Все →</a></div>
+<div class="mobile-categories">
+ <a class="mobile-category" href="{{ url_for('index', cat='Мужская одежда') }}"><span class="cat-icon emoji">👕</span><span>Одежда</span></a>
+ <a class="mobile-category" href="{{ url_for('index', cat='Электроника') }}"><span class="cat-icon"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18"/><path d="M8 7h8v10H8z"/></svg></span><span>Техника</span></a>
+ <a class="mobile-category" href="{{ url_for('index', cat='Дом и интерьер') }}"><span class="cat-icon"><svg viewBox="0 0 24 24"><path d="m3 11 9-8 9 8v10H3z"/><path d="M9 21v-7h6v7"/></svg></span><span>Для дома</span></a>
+ <a class="mobile-category" href="{{ url_for('index', cat='Игры и приставки') }}"><span class="cat-icon emoji">🎮</span><span>Игры</span></a>
+</div>
+<div class="mobile-section" id="catalog"><h2>Популярные товары</h2><a href="#catalog">Все →</a></div>
+<div class="grid">
+{% for i in items %}
+ <a class="mobile-card" style="--i:{{ loop.index0 }}" href="{{ url_for('item', item_id=i.id) }}">
+  {% if i.promoted_until > now %}<span class="promo">В топе</span>{% endif %}
+  <div class="imgbox">{% if i.photo %}<img src="{{ url_for('uploads', name=i.photo) }}" loading="lazy" alt="{{ i.title }}">{% else %}<div class="ph">{{ cs(i.category)[1] }}</div>{% endif %}<span class="mobile-fav" aria-hidden="true">♡</span></div>
+  <div class="t"><div class="price">{{ i.price|rub }}</div><div class="card-title">{{ i.title }}</div><div class="card-meta"><span>◷ {{ i.created|dt }}</span>{% if i.size %}<span class="size-chip">Размер {{ i.size }}</span>{% endif %}</div></div>
+ </a>
+{% else %}<div class="empty-state">Пока объявлений нет.<br>Станьте первым, кто разместит находку!</div>{% endfor %}
+</div>
+<div class="filters" id="all-categories"><form method="get"><input name="q" placeholder="Поиск товаров" value="{{ q }}"><select name="cat"><option value="">Все категории</option>{% for c in cats %}<option value="{{ c }}" {{ 'selected' if c==cat }}>{{ c }}</option>{% endfor %}</select><input name="pmin" type="number" placeholder="Цена от" value="{{ pmin if pmin is not none else '' }}"><input name="pmax" type="number" placeholder="Цена до" value="{{ pmax if pmax is not none else '' }}"><button>Применить фильтры</button></form></div>
+""", "Главная", items=items, q=q, cat=cat, pmin=pmin, pmax=pmax,
+        cats=CATEGORIES, now=int(time.time()))
+
+
+@app.route("/favorites")
+def favorites():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login", next=url_for("favorites")))
+    items = db().execute("""SELECT i.* FROM favorites f
+        JOIN items i ON i.id=f.item_id
+        WHERE f.user_id=? AND i.active=1 ORDER BY f.created DESC""",
+        (user["id"],)).fetchall()
+    return page("""<div class="section-title"><h2>Избранное</h2><span>{{ items|length }} товаров</span></div>
+<div class="grid">{% for i in items %}<a class="mobile-card" href="{{ url_for('item', item_id=i.id) }}">
+<div class="imgbox">{% if i.photo %}<img src="{{ url_for('uploads', name=i.photo) }}" alt="{{ i.title }}">{% else %}<div class="ph">{{ cs(i.category)[1] }}</div>{% endif %}</div>
+<div class="t"><div class="price">{{ i.price|rub }}</div><div class="card-title">{{ i.title }}</div><div class="card-meta">{{ i.created|dt }}</div></div></a>
+{% else %}<div class="empty-state">Пока ничего не добавлено.<br>Нажимайте на сердечко у понравившихся товаров.</div>{% endfor %}</div>""", "Избранное", items=items)
+
+
+@app.route("/cart")
+def cart():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login", next=url_for("cart")))
+    items = db().execute("""SELECT i.*, c.quantity FROM cart_items c
+        JOIN items i ON i.id=c.item_id
+        WHERE c.user_id=? AND i.active=1 ORDER BY c.created DESC""",
+        (user["id"],)).fetchall()
+    total = sum(i["price"] * i["quantity"] for i in items)
+    return page("""<div class="section-title"><h2>Корзина</h2><span>{{ items|length }} товаров</span></div>
+<div class="cart-list">{% for i in items %}<div class="cart-row">
+<a class="cart-thumb" href="{{ url_for('item', item_id=i.id) }}">{% if i.photo %}<img src="{{ url_for('uploads', name=i.photo) }}" alt="{{ i.title }}">{% else %}{{ cs(i.category)[1] }}{% endif %}</a>
+<div class="cart-info"><b>{{ i.title }}</b><strong>{{ i.price|rub }}</strong><small>Количество: {{ i.quantity }}</small>
+<form method="post" action="{{ url_for('cart_remove', item_id=i.id) }}"><button class="btn gray" type="submit">Убрать</button></form></div></div>
+{% else %}<div class="empty-state">Корзина пока пуста.<br>Добавьте сюда товары, которые хотите купить.</div>{% endfor %}</div>
+{% if items %}<div class="cart-total"><span>Итого</span><b>{{ total|rub }}</b></div><p class="muted-note">Покупка и оплата согласовываются напрямую с продавцом.</p>{% endif %}""", "Корзина", items=items, total=total)
+
+
+@app.route("/favorite/<int:item_id>", methods=["POST"])
+def favorite_toggle(item_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("login", next=request.referrer or url_for("index")))
+    if not db().execute("SELECT 1 FROM items WHERE id=? AND active=1", (item_id,)).fetchone():
+        abort(404)
+    exists = db().execute("SELECT 1 FROM favorites WHERE user_id=? AND item_id=?", (user["id"], item_id)).fetchone()
+    if exists:
+        db().execute("DELETE FROM favorites WHERE user_id=? AND item_id=?", (user["id"], item_id))
+        flash("Убрано из избранного")
+    else:
+        db().execute("INSERT OR IGNORE INTO favorites(user_id,item_id,created) VALUES(?,?,?)", (user["id"], item_id, int(time.time())))
+        flash("Добавлено в избранное")
+    db().commit()
+    return redirect(request.referrer or url_for("index"))
+
+
+@app.route("/cart/add/<int:item_id>", methods=["POST"])
+def cart_add(item_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("login", next=url_for("item", item_id=item_id)))
+    if not db().execute("SELECT 1 FROM items WHERE id=? AND active=1", (item_id,)).fetchone():
+        abort(404)
+    db().execute("""INSERT INTO cart_items(user_id,item_id,quantity,created) VALUES(?,?,1,?)
+        ON CONFLICT(user_id,item_id) DO UPDATE SET quantity=quantity+1""",
+        (user["id"], item_id, int(time.time())))
+    db().commit()
+    flash("Товар добавлен в корзину")
+    return redirect(url_for("cart"))
+
+
+@app.route("/cart/remove/<int:item_id>", methods=["POST"])
+def cart_remove(item_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    db().execute("DELETE FROM cart_items WHERE user_id=? AND item_id=?", (user["id"], item_id))
+    db().commit()
+    flash("Товар удалён из корзины")
+    return redirect(url_for("cart"))
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        email = request.form["email"].strip().lower()
+        pw = request.form["password"]
+        contact = request.form["contact"].strip()
+        display_name = request.form.get("display_name", "").strip()[:50]
+        if not email or len(pw) < 6 or not contact or not display_name:
+            flash("Заполните все поля, пароль — от 6 символов")
+        else:
+            first = db().execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+            try:
+                cur = db().execute(
+                    "INSERT INTO users(email,password,contact,is_admin,display_name) "
+                    "VALUES(?,?,?,?,?)",
+                    (email, generate_password_hash(pw), contact, int(first), display_name))
+                db().commit()
+                session["uid"] = cur.lastrowid
+                return redirect(url_for("index"))
+            except sqlite3.IntegrityError:
+                flash("Такая почта уже зарегистрирована")
+    return page("""<form class="box" method="post"><h2 class="form-heading">Создать аккаунт</h2><p class="form-subtitle">Добро пожаловать в Asoka.</p>
+<div class="field"><label>Имя пользователя</label><input name="display_name" maxlength="50" placeholder="Как к вам обращаться" required></div>
+<div class="field"><label>Электронная почта</label><input name="email" type="email" placeholder="Почта" required></div>
+<div class="field"><label>Пароль</label><input name="password" type="password" placeholder="Не менее 6 символов" required></div>
+<div class="field"><label>Контакт для покупателей</label><input name="contact" placeholder="Телефон или @telegram" required></div>
+<button class="auth-submit">Создать аккаунт</button><p class="auth-switch">Уже есть аккаунт? <a href="{{ url_for('login') }}">Войти</a></p></form>""", "Регистрация")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        u = db().execute("SELECT * FROM users WHERE email=?",
+                         (request.form["email"].strip().lower(),)).fetchone()
+        if u and check_password_hash(u["password"], request.form["password"]):
+            session["uid"] = u["id"]
+            target = request.args.get("next", "")
+            return redirect(target if target.startswith("/") and not target.startswith("//") else url_for("index"))
+        flash("Неверная почта или пароль")
+    return page("""<form class="box auth-box" method="post"><span class="auth-kicker">С возвращением</span><h2 class="form-heading">Войти в Asoka</h2><p class="form-subtitle">Продолжите искать интересные находки.</p>
+<div class="field"><label>Электронная почта</label><input name="email" type="email" placeholder="you@example.com" autocomplete="email" required></div>
+<div class="field"><label>Пароль</label><input name="password" type="password" placeholder="Ваш пароль" autocomplete="current-password" required></div>
+<button class="auth-submit">Войти</button><p class="auth-switch">Ещё нет аккаунта? <a href="{{ url_for('register') }}">Зарегистрироваться</a></p></form>""", "Вход")
+
+
+@app.route("/profile", methods=["GET", "POST"])
+def profile():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    if request.method == "POST":
+        name = request.form.get("display_name", "").strip()[:50]
+        contact = request.form.get("contact", "").strip()[:120]
+        if not name or not contact:
+            flash("Укажите имя и контакт для связи")
+            return redirect(url_for("profile"))
+        avatar = user["avatar"] or ""
+        f = request.files.get("avatar")
+        if f and f.filename:
+            ext = f.filename.rsplit(".", 1)[-1].lower()
+            if ext not in ALLOWED:
+                flash("Аватар: только JPG, PNG или WebP")
+                return redirect(url_for("profile"))
+            avatar = f"{uuid.uuid4().hex}.{ext}"
+            f.save(os.path.join(UPLOADS, avatar))
+        db().execute("UPDATE users SET display_name=?, contact=?, avatar=? WHERE id=?",
+                     (name, contact, avatar, user["id"]))
+        db().commit()
+        flash("Профиль обновлён")
+        return redirect(url_for("profile"))
+    return page("""<form class="box" method="post" enctype="multipart/form-data">
+<h2 class="form-heading">Мой профиль</h2><p class="form-subtitle">Настройте, как вас видят покупатели.</p>
+<div class="profile-head">{% if u.avatar %}<img class="profile-avatar" src="{{ url_for('uploads', name=u.avatar) }}">{% else %}<div class="profile-avatar">👤</div>{% endif %}<div><b>{{ u.display_name or 'Пользователь Asoka' }}</b><small style="display:block;color:var(--muted)">{{ u.email }}</small></div></div>
+<div class="field"><label>Имя пользователя</label><input name="display_name" maxlength="50" value="{{ u.display_name or '' }}" required></div>
+<div class="field"><label>Контакт для покупателей</label><input name="contact" maxlength="120" value="{{ u.contact }}" required></div>
+<div class="field"><label>Аватар</label><input name="avatar" type="file" accept=".jpg,.jpeg,.png,.webp,image/*"><small>JPG, PNG или WebP</small></div>
+<button>Сохранить профиль</button></form>""", "Мой профиль", u=user)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("index"))
+
+
+@app.route("/new", methods=["GET", "POST"])
+def new_item():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    if request.method == "POST":
+        title = request.form["title"].strip()
+        price = request.form.get("price", type=int)
+        cat = request.form["category"]
+        if not title or price is None or price < 0 or cat not in CATEGORIES:
+            flash("Проверьте название, цену и категорию")
+        else:
+            uploaded = [f for f in request.files.getlist("photos") if f and f.filename]
+            if len(uploaded) > MAX_PHOTOS:
+                flash(f"Можно добавить не более {MAX_PHOTOS} фотографий")
+                return redirect(url_for("new_item"))
+            saved = []
+            for f in uploaded:
+                ext = f.filename.rsplit(".", 1)[-1].lower()
+                if ext not in ALLOWED:
+                    flash("Фото: только JPG, PNG или WebP")
+                    return redirect(url_for("new_item"))
+                filename = f"{uuid.uuid4().hex}.{ext}"
+                f.save(os.path.join(UPLOADS, filename))
+                saved.append(filename)
+            photo = saved[0] if saved else None
+            cur = db().execute(
+                "INSERT INTO items(user_id,title,description,size,price,category,"
+                "city,photo,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                (user["id"], title, request.form.get("description", "").strip(),
+                 request.form.get("size", "").strip(), price, cat, CITY, photo, int(time.time())))
+            item_id = cur.lastrowid
+            for position, filename in enumerate(saved):
+                db().execute("INSERT INTO item_photos(item_id,filename,position) VALUES(?,?,?)",
+                             (item_id, filename, position))
+            db().commit()
+            return redirect(url_for("item", item_id=item_id))
+    return page("""<form class="box" method="post" enctype="multipart/form-data">
+<h2 class="form-heading">Новое объявление</h2><p class="form-subtitle">Расскажите о вещи — покупатели найдут её на Asoka.</p>
+<div class="field-grid">
+ <div class="field full"><label>Название товара</label><input name="title" placeholder="Например, куртка Polo Ralph Lauren" required></div>
+ <div class="field"><label>Категория</label><select name="category">{% for c in cats %}<option>{{ c }}</option>{% endfor %}</select></div>
+ <div class="field"><label>Цена</label><input name="price" type="number" min="0" placeholder="Цена, ₽" required></div>
+ <div class="field"><label>Размер</label><input name="size" maxlength="40" placeholder="Например, M / 42 / 靴"></div>
+ <div class="field full"><label>Фотографии товара</label><input name="photos" type="file" multiple accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"><small>До 8 фото. Первое станет главным.</small></div>
+ <div class="field full"><label>Описание</label><textarea name="description" rows="5" placeholder="Состояние, бренд, особенности и другая важная информация..."></textarea></div>
+</div><button type="submit">Опубликовать объявление</button></form>""", "Новое объявление", cats=CATEGORIES)
+
+
+@app.route("/item/<int:item_id>")
+def item(item_id):
+    row = db().execute(
+        "SELECT items.*, users.contact, users.display_name, users.avatar, users.id AS seller_id "
+        "FROM items JOIN users ON users.id=items.user_id WHERE items.id=? AND active=1",
+        (item_id,)).fetchone()
+    if not row:
+        abort(404)
+    photos = db().execute("SELECT filename FROM item_photos WHERE item_id=? ORDER BY position,id", (item_id,)).fetchall()
+    if not photos and row["photo"]:
+        photos = [{"filename": row["photo"]}]
+    return page("""<div class="item">
+<div class="gallery">{% if photos %}<img id="mainPhoto" class="gallery-main" src="{{ url_for('uploads', name=photos[0].filename) }}" alt="{{ i.title }}"><div class="thumbs">{% for ph in photos %}<button type="button" class="{{ 'active' if loop.first else '' }}" onclick="document.getElementById('mainPhoto').src=this.querySelector('img').src;document.querySelectorAll('.thumbs button').forEach(x=>x.classList.remove('active'));this.classList.add('active')"><img src="{{ url_for('uploads', name=ph.filename) }}" alt="Фото {{ loop.index }}"></button>{% endfor %}</div>{% else %}<div class="gallery-main ph">{{ cs(i.category)[1] }}</div>{% endif %}</div>
+<div class="item-info"><span class="badge" style="--c:{{ cs(i.category)[0] }}">{{ cs(i.category)[1] }} {{ i.category }}</span>
+<h1>{{ i.title }}</h1><div class="item-price">{{ i.price|rub }}</div><p style="color:#77758d;font-size:13px">⌖ {{ i.city }}</p>
+<div class="detail-box"><h3>РАЗМЕР</h3><p>{{ i.size or 'Не указан продавцом' }}</p></div>
+<div class="detail-box"><h3>ОПИСАНИЕ</h3><p>{{ i.description or 'Продавец не добавил описание.' }}</p></div>
+<div class="seller-row"><img class="seller-avatar" src="{{ url_for('uploads', name=i.avatar) if i.avatar else '' }}" onerror="this.style.display='none'" alt=""><div><b>{{ i.display_name or 'Продавец Asoka' }}</b><small>Продавец на Asoka</small></div></div>
+<div class="item-actions"><form method="post" action="{{ url_for('favorite_toggle', item_id=i.id) }}"><button class="btn btn-outline" type="submit">♡ В избранное</button></form><form method="post" action="{{ url_for('cart_add', item_id=i.id) }}"><button type="submit">＋ В корзину</button></form></div>
+<div class="contact-box" id="contact"><b>Готовы забрать эту вещь?</b><p style="margin:7px 0 0;color:var(--muted);font-size:13px">Нажмите, чтобы связаться с продавцом и договориться о покупке.</p><a class="btn buy-button" href="{{ contact_url(i.contact) }}" target="_blank" rel="noopener">Купить / связаться с продавцом →</a><p style="font-size:12px;color:var(--muted);margin:7px 0 0">Контакт продавца: {{ i.contact }}</p></div>
+<hr style="border:0;border-top:1px solid #eee;margin:18px 0">
+{% if user %}<form method="post" action="{{ url_for('report', item_id=i.id) }}"><b>Пожаловаться на объявление</b>
+<select name="reason">{% for r in reasons %}<option>{{ r }}</option>{% endfor %}</select>
+<input name="comment" maxlength="300" placeholder="Комментарий (необязательно)"><button class="btn red">Отправить жалобу</button></form>
+{% else %}<p><a href="{{ url_for('login') }}">Войдите</a>, чтобы пожаловаться.</p>{% endif %}</div></div>""", row["title"], i=row, photos=photos, reasons=REPORT_REASONS)
+
+
+@app.route("/item/<int:item_id>/report", methods=["POST"])
+def report(item_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    if not db().execute("SELECT 1 FROM items WHERE id=?", (item_id,)).fetchone():
+        abort(404)
+    dup = db().execute("SELECT 1 FROM reports WHERE item_id=? AND reporter_id=? "
+                       "AND status='new'", (item_id, user["id"])).fetchone()
+    if dup:
+        flash("Вы уже отправляли жалобу на это объявление")
+        return redirect(url_for("item", item_id=item_id))
+    reason = request.form.get("reason", "Другое")
+    if reason not in REPORT_REASONS:
+        reason = "Другое"
+    comment = request.form.get("comment", "").strip()[:300]
+    if comment:
+        reason = f"{reason}: {comment}"
+    db().execute("INSERT INTO reports(item_id,reporter_id,reason,status,created) "
+                 "VALUES(?,?,?,'new',?)",
+                 (item_id, user["id"], reason, int(time.time())))
+    db().commit()
+    flash("Спасибо, жалоба отправлена на модерацию")
+    return redirect(url_for("item", item_id=item_id))
+
+
+@app.route("/my")
+def my_items():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    items = db().execute(
+        "SELECT * FROM items WHERE user_id=? AND active=1 ORDER BY created DESC",
+        (user["id"],)).fetchall()
+    return page("""<h2>Мои объявления</h2>
+{% for i in items %}<div class="item" style="margin-bottom:12px">
+<a href="{{ url_for('item', item_id=i.id) }}"><b>{{ i.title }}</b></a> — {{ i.price|rub }}
+{% if i.promoted_until > now %}<span class="badge" style="--c:#ff7a00">🔥 Топ</span>{% endif %}
+<div style="margin-top:10px">
+<form class="inline" method="post" action="{{ url_for('promote', item_id=i.id) }}">
+<button class="btn gold">Поднять в топ (7 дней)</button></form>
+<form class="inline" method="post" action="{{ url_for('delete', item_id=i.id) }}">
+<button class="btn red">Снять</button></form></div></div>
+{% else %}<p>Объявлений пока нет.</p>{% endfor %}""",
+        "Мои объявления", items=items, now=int(time.time()))
+
+
+@app.route("/item/<int:item_id>/promote", methods=["POST"])
+def promote(item_id):
+    user = current_user()
+    if not user:
+        abort(403)
+    # ЗДЕСЬ подключается оплата (ЮKassa, CloudPayments и т.п.).
+    db().execute("UPDATE items SET promoted_until=? WHERE id=? AND user_id=?",
+                 (int(time.time()) + PROMO_SECONDS, item_id, user["id"]))
+    db().commit()
+    flash("Объявление поднято в топ на 7 дней")
+    return redirect(url_for("my_items"))
+
+
+@app.route("/item/<int:item_id>/delete", methods=["POST"])
+def delete(item_id):
+    user = current_user()
+    if not user:
+        abort(403)
+    db().execute("UPDATE items SET active=0 WHERE id=? AND user_id=?",
+                 (item_id, user["id"]))
+    db().commit()
+    return redirect(url_for("my_items"))
+
+
+# ---------- админ-панель ----------
+@app.route("/admin")
+def admin():
+    admin_required()
+    show_all = request.args.get("all") == "1"
+    sql = """SELECT r.id, r.reason, r.status, r.created,
+        i.id AS item_id, i.title, i.active,
+        rep.email AS rep_email, rep.contact AS rep_contact,
+        s.email AS seller_email, s.contact AS seller_contact
+      FROM reports r
+      LEFT JOIN items i ON i.id=r.item_id
+      LEFT JOIN users rep ON rep.id=r.reporter_id
+      LEFT JOIN users s ON s.id=i.user_id"""
+    if not show_all:
+        sql += " WHERE r.status='new'"
+    sql += " ORDER BY r.created DESC LIMIT 200"
+    reports = db().execute(sql).fetchall()
+    stats = dict(
+        users=db().execute("SELECT COUNT(*) FROM users").fetchone()[0],
+        items=db().execute("SELECT COUNT(*) FROM items WHERE active=1").fetchone()[0],
+        new_reports=db().execute(
+            "SELECT COUNT(*) FROM reports WHERE status='new'").fetchone()[0])
+    return page("""<h2>🛡️ Админ-панель</h2>
+<div class="stats">
+<div class="stat">Пользователей<b>{{ s.users }}</b></div>
+<div class="stat">Активных объявлений<b>{{ s['items'] }}</b></div>
+<div class="stat" style="border-color:#ff5c9d">Новых жалоб<b>{{ s.new_reports }}</b></div></div>
+<h3>Жалобы: {{ 'все' if show_all else 'новые' }}
+ — <a href="{{ url_for('admin', all=(0 if show_all else 1)) }}">
+ {{ 'только новые' if show_all else 'показать все' }}</a></h3>
+<div class="tw"><table>
+<tr><th>Дата</th><th>Объявление</th><th>Причина</th><th>Кто пожаловался</th>
+<th>Продавец</th><th>Статус / действия</th></tr>
+{% for r in reports %}<tr>
+<td>{{ r.created|dt }}</td>
+<td>{% if r.item_id %}<a href="{{ url_for('item', item_id=r.item_id) }}">{{ r.title }}</a>
+ {% if not r.active %}<br><small>(снято)</small>{% endif %}{% else %}удалено{% endif %}</td>
+<td>{{ r.reason }}</td>
+<td>{% if r.rep_email %}{{ r.rep_email }}<br><small>{{ r.rep_contact }}</small>
+ {% else %}аноним (старая жалоба){% endif %}</td>
+<td>{{ r.seller_email or '—' }}<br><small>{{ r.seller_contact or '' }}</small></td>
+<td>{% if r.status == 'new' %}<span class="new">новая</span><br>
+ <form class="inline" method="post" action="{{ url_for('admin_remove', report_id=r.id) }}">
+ <button class="btn red">Снять объявление</button></form>
+ <form class="inline" method="post" action="{{ url_for('admin_dismiss', report_id=r.id) }}">
+ <button class="btn gray">Отклонить</button></form>
+ {% else %}<span class="done">{{ 'объявление снято' if r.status == 'removed' else 'отклонена' }}</span>{% endif %}
+</td></tr>
+{% else %}<tr><td colspan="6">Жалоб нет 🎉</td></tr>{% endfor %}
+</table></div>""", "Админ-панель", reports=reports, s=stats, show_all=show_all)
+
+
+@app.route("/admin/report/<int:report_id>/remove", methods=["POST"])
+def admin_remove(report_id):
+    admin_required()
+    r = db().execute("SELECT item_id FROM reports WHERE id=?", (report_id,)).fetchone()
+    if r and r["item_id"]:
+        db().execute("UPDATE items SET active=0 WHERE id=?", (r["item_id"],))
+        db().execute("UPDATE reports SET status='removed' WHERE item_id=? "
+                     "AND status='new'", (r["item_id"],))
+        db().commit()
+        flash("Объявление снято, связанные жалобы закрыты")
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/report/<int:report_id>/dismiss", methods=["POST"])
+def admin_dismiss(report_id):
+    admin_required()
+    db().execute("UPDATE reports SET status='dismissed' WHERE id=?", (report_id,))
+    db().commit()
+    flash("Жалоба отклонена")
+    return redirect(url_for("admin"))
+
+
+@app.route("/uploads/<name>")
+def uploads(name):
+    return send_from_directory(UPLOADS, name)
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+if __name__ == "__main__":
+    init_db()
+    port = 5000
+    print("\nНа этом компьютере:        http://127.0.0.1:%d" % port)
+    print("Друзьям в вашей Wi-Fi сети: http://%s:%d\n" % (lan_ip(), port))
+    # host=0.0.0.0 открывает сайт для устройств в вашей сети.
+    # debug=False обязательно: в режиме отладки любой в сети мог бы выполнить код на вашем ПК.
+    app.run(host="0.0.0.0", port=port, debug=False)
